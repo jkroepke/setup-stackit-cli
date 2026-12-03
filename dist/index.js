@@ -7155,19 +7155,12 @@ function requireFormdata () {
 	  }
 
 	  [nodeUtil.inspect.custom] (depth, options) {
-	    const state = this.#state.reduce((a, b) => {
-	      if (a[b.name]) {
-	        if (Array.isArray(a[b.name])) {
-	          a[b.name].push(b.value);
-	        } else {
-	          a[b.name] = [a[b.name], b.value];
-	        }
-	      } else {
-	        a[b.name] = b.value;
-	      }
-
-	      return a
-	    }, { __proto__: null });
+	    const state = Object.groupBy(this.#state, ({ name }) => name);
+	    for (const [name, entries] of Object.entries(state)) {
+	      state[name] = entries.length === 1
+	        ? entries[0].value
+	        : entries.map(({ value }) => value);
+	    }
 
 	    options.depth ??= depth;
 	    options.colors ??= true;
@@ -15466,7 +15459,9 @@ function requireClientH2 () {
 	    // refH2Session/unrefH2Session.
 	    refed: true,
 	    ping: {
-	      interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref()
+	      interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref(),
+	      // Set while a periodic PING waits for its ack.
+	      pending: false
 	    }
 	  };
 	  session[kReceivedGoAway] = false;
@@ -15731,6 +15726,10 @@ function requireClientH2 () {
 	    return
 	  }
 
+	  resetUnresponsiveHttp2Session(session);
+	}
+
+	function resetUnresponsiveHttp2Session (session) {
 	  const err = new SocketError('HTTP/2: connection unresponsive', util.getSocketInfo(session[kSocket]));
 	  session[kError] = err;
 	  resetHttp2Session(session, err);
@@ -15824,16 +15823,27 @@ function requireClientH2 () {
 	    return
 	  }
 
-	  // If no ping sent, do nothing
+	  // An unacked PING never calls back, so a connection that silently died
+	  // (dropped by a NAT or load balancer, a hung peer) would be kept forever when
+	  // no stream times out on it, e.g. when every request is aborted first.
+	  if (state.ping.pending) {
+	    resetUnresponsiveHttp2Session(session);
+	    return
+	  }
+
+	  state.ping.pending = true;
 	  session.ping(onPing.bind(session));
 
 	  function onPing (err, duration) {
+	    state.ping.pending = false;
+
 	    const client = this[kClient];
 	    const socket = this[kSocket];
 
 	    if (err != null) {
 	      const error = new InformationalError(`HTTP/2: "PING" errored - type ${err.message}`);
-	      socket[kError] = error;
+	      // Keep the reason the session was torn down if that is what cancelled the PING.
+	      socket[kError] ??= error;
 	      client[kOnError](error);
 	    } else {
 	      client.emit('ping', duration);
@@ -17745,8 +17755,37 @@ function requireClient () {
 
 	  client[kConnecting] = true;
 
+	  // The name this attempt verifies the server's certificate for. While it
+	  // connects, its requests can be aborted and _resume() can switch
+	  // client[kServerName] to the name of the next queued request.
+	  const servername = client[kServerName];
+
 	  let calledBack = false;
 	  let cancelled = false;
+
+	  // Ends this attempt without a 'connectionError': no request failed, and a
+	  // Pool would retire this client.
+	  const abandon = (socket, err) => {
+	    client[kConnecting] = false;
+
+	    if (channels.connectError.hasSubscribers) {
+	      channels.connectError.publish({
+	        connectParams: {
+	          host,
+	          hostname,
+	          protocol,
+	          port,
+	          version: client[kHTTPContext]?.version,
+	          servername,
+	          localAddress: client[kLocalAddress]
+	        },
+	        connector: client[kConnector],
+	        error: err
+	      });
+	    }
+
+	    util.destroy(socket.on('error', noop), err);
+	  };
 
 	  if (channels.beforeConnect.hasSubscribers) {
 	    channels.beforeConnect.publish({
@@ -17756,7 +17795,7 @@ function requireClient () {
 	        protocol,
 	        port,
 	        version: client[kHTTPContext]?.version,
-	        servername: client[kServerName],
+	        servername,
 	        localAddress: client[kLocalAddress]
 	      },
 	      connector: client[kConnector]
@@ -17769,7 +17808,7 @@ function requireClient () {
 	      hostname,
 	      protocol,
 	      port,
-	      servername: client[kServerName],
+	      servername,
 	      localAddress: client[kLocalAddress]
 	    }, (err, socket) => {
 	      calledBack = true;
@@ -17784,7 +17823,7 @@ function requireClient () {
 	      client[kCancelConnect] = null;
 
 	      if (err) {
-	        handleConnectError(client, err, { host, hostname, protocol, port });
+	        handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	        client[kResume]();
 	        return
 	      }
@@ -17797,13 +17836,21 @@ function requireClient () {
 
 	      assert(socket);
 
+	      if (client[kServerName] !== servername) {
+	        // The server proved its identity for another name than the one the
+	        // queued requests are for: never send them on this connection.
+	        abandon(socket, new InformationalError('servername changed'));
+	        client[kResume]();
+	        return
+	      }
+
 	      try {
 	        client[kHTTPContext] = socket.alpnProtocol === 'h2'
 	          ? connectH2(client, socket)
 	          : connectH1(client, socket);
 	      } catch (err) {
 	        socket.destroy().on('error', noop);
-	        handleConnectError(client, err, { host, hostname, protocol, port });
+	        handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	        client[kResume]();
 	        return
 	      }
@@ -17823,7 +17870,7 @@ function requireClient () {
 	            protocol,
 	            port,
 	            version: client[kHTTPContext]?.version,
-	            servername: client[kServerName],
+	            servername,
 	            localAddress: client[kLocalAddress]
 	          },
 	          connector: client[kConnector],
@@ -17841,35 +17888,16 @@ function requireClient () {
 	      client[kCancelConnect] = (err) => {
 	        cancelled = true;
 	        client[kCancelConnect] = null;
-	        client[kConnecting] = false;
-
-	        // Not a 'connectionError': that would make a Pool retire this client.
-	        if (channels.connectError.hasSubscribers) {
-	          channels.connectError.publish({
-	            connectParams: {
-	              host,
-	              hostname,
-	              protocol,
-	              port,
-	              version: client[kHTTPContext]?.version,
-	              servername: client[kServerName],
-	              localAddress: client[kLocalAddress]
-	            },
-	            connector: client[kConnector],
-	            error: err
-	          });
-	        }
-
-	        util.destroy(connecting.on('error', noop), err);
+	        abandon(connecting, err);
 	      };
 	    }
 	  } catch (err) {
-	    handleConnectError(client, err, { host, hostname, protocol, port });
+	    handleConnectError(client, err, { host, hostname, protocol, port, servername });
 	    client[kResume]();
 	  }
 	}
 
-	function handleConnectError (client, err, { host, hostname, protocol, port }) {
+	function handleConnectError (client, err, { host, hostname, protocol, port, servername }) {
 	  if (client.destroyed) {
 	    return
 	  }
@@ -17884,7 +17912,7 @@ function requireClient () {
 	        protocol,
 	        port,
 	        version: client[kHTTPContext]?.version,
-	        servername: client[kServerName],
+	        servername,
 	        localAddress: client[kLocalAddress]
 	      },
 	      connector: client[kConnector],
@@ -17900,7 +17928,8 @@ function requireClient () {
 	      util.errorRequest(client, running[i], err);
 	    }
 
-	    while (client[kPending] > 0 && client[kQueue][client[kPendingIdx]].servername === client[kServerName]) {
+	    // Only the requests for the name the certificate failed for.
+	    while (client[kPending] > 0 && client[kQueue][client[kPendingIdx]].servername === servername) {
 	      const request = client[kQueue].splice(client[kPendingIdx], 1)[0];
 	      util.errorRequest(client, request, err);
 	    }
@@ -17991,6 +18020,9 @@ function requireClient () {
 	        client[kHTTPContext] = null;
 	        resume(client);
 	      });
+	      // A pending attempt verifies the server for the previous name, and its
+	      // connection is discarded once it connects: do not wait for it.
+	      client[kCancelConnect]?.(new InformationalError('servername changed'));
 	    }
 
 	    if (client[kConnecting]) {
@@ -19332,7 +19364,7 @@ function requireAgent () {
 	        ? { ...this[kOptions], allowH2: false }
 	        : this[kOptions]);
 
-	      const closeClientIfUnused = () => {
+	      const closeClientIfUnused = (deferred = false) => {
 	        if (this[kClients].get(key) !== dispatcher) {
 	          return
 	        }
@@ -19342,7 +19374,16 @@ function requireAgent () {
 	        // no connected clients and is not busy, but it still has pending work.
 	        // Closing it here lets the replacement Client finish those requests
 	        // and then destroys that new connection with ClientDestroyedError.
-	        if (dispatcher[kConnected] > 0 || dispatcher[kBusy] || dispatcher[kPending] > 0) {
+	        if (dispatcher[kConnected] > 0 || dispatcher[kBusy]) {
+	          return
+	        }
+
+	        if (dispatcher[kPending] > 0) {
+	          if (!deferred) {
+	            queueMicrotask(() => {
+	              closeClientIfUnused(true);
+	            });
+	          }
 	          return
 	        }
 
@@ -20727,8 +20768,10 @@ function requireProxyAgent () {
 	          headers: this[kProxyHeaders],
 	          connect,
 	          factory: agentFactory,
-	          username: opts.username || username,
-	          password: opts.password || password,
+	          // Socks5ProxyAgent decodes the credentials embedded in the URI;
+	          // the URL getters return them still percent-encoded.
+	          username: opts.username,
+	          password: opts.password,
 	          connectTimeout,
 	          proxyTls: opts.proxyTls,
 	          requestTls: opts.requestTls
@@ -22877,7 +22920,7 @@ function requireApiRequest () {
 
 	    if (statusCode < 200) {
 	      if (this.onInfo) {
-	        this.onInfo({ statusCode, headers: responseHeaderData });
+	        this.runInAsyncScope(this.onInfo, null, { statusCode, headers: responseHeaderData });
 	      }
 	      return
 	    }
@@ -23438,7 +23481,7 @@ function requireApiPipeline () {
 	          err = new RequestAbortedError();
 	        }
 
-	        if (abort && err) {
+	        if (abort && (err || !res?.readableEnded)) {
 	          abort();
 	        }
 
@@ -51850,7 +51893,7 @@ function _getGlobal(key, defaultValue) {
 const toolName = 'stackit';
 const githubRepository = 'stackitcloud/stackit-cli';
 // renovate: github=stackitcloud/stackit-cli
-const defaultVersion = 'v0.77.2';
+const defaultVersion = 'v0.78.0';
 function binaryName(version, os, arch) {
     version = semverExports.clean(version) || version;
     return `stackit-cli_${version}_${os}_${arch}.${os === 'windows' ? 'zip' : 'tar.gz'}`;
